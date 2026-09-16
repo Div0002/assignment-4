@@ -6,5 +6,11 @@ crosstool-ng
 aesd-build
 .vscode/
 test.sh.log
+<<<<<<< HEAD
 /server/aesdsocket
 /server/valgrind-out.txt
+=======
+aesdsocket
+server/aesdsocket
+server/valgrind-out.txt
+>>>>>>> assignments-base/assignment6
