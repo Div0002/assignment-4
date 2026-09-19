@@ -1,7 +1,7 @@
 CC := $(CROSS_COMPILE)gcc
 
-CFLAGS ?= -Wall -Wextra -Werror -std=c11
-LDFLAGS ?=
+CFLAGS ?= -Wall -Wextra -Werror -std=c11 -pthread
+LDFLAGS ?= -pthread
 
 TARGET := aesdsocket
 SOURCE := aesdsocket.c

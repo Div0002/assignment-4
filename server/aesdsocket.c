@@ -15,6 +15,9 @@
 #include <sys/types.h>
 #include <syslog.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/queue.h>
+#include <time.h>
 
 #define AESD_PORT               (9000U)
 #define AESD_LISTEN_BACKLOG     (10)
@@ -24,7 +27,22 @@
 
 #define AESD_DATA_FILE "/var/tmp/aesdsocketdata"
 
+struct thread_data
+{
+    pthread_t thread_id;
+    int client_fd;
+    char client_ip[INET_ADDRSTRLEN];
+    bool complete;
+
+    SLIST_ENTRY(thread_data) entries;
+};
+
+SLIST_HEAD(thread_list, thread_data);
+
 static volatile sig_atomic_t g_termination_requested = 0;
+//static pthread_mutex_t g_thread_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_file_mutex = PTHREAD_MUTEX_INITIALIZER;
+static timer_t g_timestamp_timer;
 
 /**
  * Records a termination request.
@@ -501,13 +519,39 @@ static int handle_client_connection(int client_fd)
 
                     if (result == 0)
                     {
-                        result = append_packet_to_file(packet_buffer,
-                                                       packet_length);
-                    }
+                        int mutex_result;
 
-                    if (result == 0)
-                    {
-                        result = send_complete_data_file(client_fd);
+                        mutex_result = pthread_mutex_lock(&g_file_mutex);
+
+                        if (mutex_result != 0)
+                        {
+                            syslog(LOG_ERR,
+                                   "pthread_mutex_lock failed: %s",
+                                   strerror(mutex_result));
+
+                            result = -1;
+                        }
+                        else
+                        {
+                            result = append_packet_to_file(packet_buffer,
+                                                        packet_length);
+
+                            if (result == 0)
+                            {
+                                result = send_complete_data_file(client_fd);
+                            }
+
+                            mutex_result = pthread_mutex_unlock(&g_file_mutex);
+
+                            if (mutex_result != 0)
+                            {
+                                syslog(LOG_ERR,
+                                       "pthread_mutex_unlock failed: %s",
+                                       strerror(mutex_result));
+
+                                result = -1;
+                            }
+                        }
                     }
 
                     packet_length = 0U;
@@ -539,11 +583,184 @@ static int handle_client_connection(int client_fd)
     return result;
 }
 
+
+/* Handles one client connection in a worker thread. */
+static void *client_thread(void *argument)
+{
+    struct thread_data *thread_data;
+
+    thread_data = (struct thread_data *)argument;
+
+    if (handle_client_connection(thread_data->client_fd) != 0)
+    {
+
+        if (g_termination_requested == 0)
+        {
+            syslog(LOG_ERR,
+                   "Error while processing connection from %s",
+                   thread_data->client_ip);
+        }
+    }
+
+    if (close(thread_data->client_fd) != 0)
+    {
+        syslog(LOG_ERR,
+               "Unable to close client socket: %s",
+               strerror(errno));
+    }
+
+    syslog(LOG_INFO,
+           "Closed connection from %s",
+           thread_data->client_ip);
+
+    thread_data->complete = true;
+
+    return NULL;
+}
+
+static void shutdown_all_client_sockets(struct thread_list *threads)
+{
+    struct thread_data *thread_data;
+
+    SLIST_FOREACH(thread_data, threads, entries)
+    {
+        (void)shutdown(thread_data->client_fd, SHUT_RDWR);
+    }
+}
+
+static void join_all_client_threads(struct thread_list *threads)
+{
+    struct thread_data *thread_data;
+
+    while (SLIST_EMPTY(threads) == 0)
+    {
+        thread_data = SLIST_FIRST(threads);
+
+        (void)pthread_join(thread_data->thread_id, NULL);
+
+        SLIST_REMOVE_HEAD(threads, entries);
+
+        free(thread_data);
+    }
+}
+
+static void add_timestamp(void)
+{
+    time_t current_time;
+    struct tm time_info;
+    char timestamp_buffer[128];
+    size_t timestamp_length;
+    int mutex_result;
+
+    current_time = time(NULL);
+
+    if (localtime_r(&current_time, &time_info) == NULL)
+    {
+        syslog(LOG_ERR, "localtime_r failed");
+        return;
+    }
+
+    timestamp_length = strftime(timestamp_buffer,
+                                sizeof(timestamp_buffer),
+                                "timestamp:%a, %d %b %Y %T %z\n",
+                                &time_info);
+
+    if (timestamp_length == 0U)
+    {
+        syslog(LOG_ERR, "strftime failed");
+        return;
+    }
+
+    mutex_result = pthread_mutex_lock(&g_file_mutex);
+
+    if (mutex_result != 0)
+    {
+        syslog(LOG_ERR,
+               "pthread_mutex_lock failed: %s",
+               strerror(mutex_result));
+        return;
+    }
+
+    if (append_packet_to_file((const uint8_t *)timestamp_buffer,
+                              timestamp_length) != 0)
+    {
+        syslog(LOG_ERR, "Unable to append timestamp");
+    }
+
+    mutex_result = pthread_mutex_unlock(&g_file_mutex);
+
+    if (mutex_result != 0)
+    {
+        syslog(LOG_ERR,
+               "pthread_mutex_unlock failed: %s",
+               strerror(mutex_result));
+    }
+}
+
+static void timestamp_timer_handler(union sigval timer_value)
+{
+    (void)timer_value;
+
+    if (g_termination_requested == 0)
+    {
+        add_timestamp();
+    }
+}
+
+static int initialize_timestamp_timer(void)
+{
+    struct sigevent timer_event;
+    struct itimerspec timer_spec;
+
+    (void)memset(&timer_event, 0, sizeof(timer_event));
+    timer_event.sigev_notify = SIGEV_THREAD;
+    timer_event.sigev_notify_function = timestamp_timer_handler;
+
+    if (timer_create(CLOCK_REALTIME,
+                     &timer_event,
+                     &g_timestamp_timer) != 0)
+    {
+        syslog(LOG_ERR,
+               "timer_create failed: %s",
+               strerror(errno));
+        return -1;
+    }
+
+    (void)memset(&timer_spec, 0, sizeof(timer_spec));
+
+    timer_spec.it_value.tv_sec = 10;
+    timer_spec.it_value.tv_nsec = 0;
+
+    timer_spec.it_interval.tv_sec = 10;
+    timer_spec.it_interval.tv_nsec = 0;
+
+    if (timer_settime(g_timestamp_timer,
+                      0,
+                      &timer_spec,
+                      NULL) != 0)
+    {
+        syslog(LOG_ERR,
+               "timer_settime failed: %s",
+               strerror(errno));
+
+        (void)timer_delete(g_timestamp_timer);
+        return -1;
+    }
+
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     bool daemon_mode = false;
     int server_fd;
     int exit_status = 0;
+    struct thread_list threads;
+    struct thread_data *thread_data;
+    int pthread_result;
+
+
+    SLIST_INIT(&threads);
 
     openlog("aesdsocket", LOG_PID, LOG_USER);
 
@@ -612,6 +829,13 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+    if (initialize_timestamp_timer() != 0)
+    {
+        (void)close(server_fd);
+        closelog();
+        return -1;
+    }
+
     while (g_termination_requested == 0)
     {
         struct sockaddr_in client_address;
@@ -650,23 +874,46 @@ int main(int argc, char *argv[])
 
         syslog(LOG_INFO, "Accepted connection from %s", client_ip);
 
-        if (handle_client_connection(client_fd) != 0)
+        thread_data = malloc(sizeof(*thread_data));
+        if (thread_data == NULL)
         {
-            if (g_termination_requested == 0)
-            {
-                syslog(LOG_ERR,
-                       "Error while processing connection from %s",
-                       client_ip);
-            }
+            syslog(LOG_ERR,
+                   "Unable to allocate client thread data");
+
+            (void)close(client_fd);
+            exit_status = -1;
+            break;
         }
 
-        if (close(client_fd) != 0)
+        thread_data->client_fd = client_fd;
+        thread_data->complete = false;
+
+        (void)strncpy(thread_data->client_ip,
+                      client_ip,
+                      sizeof(thread_data->client_ip));
+
+        thread_data->client_ip[sizeof(thread_data->client_ip) - 1U] = '\0';
+
+        pthread_result = pthread_create(&thread_data->thread_id,
+                                        NULL,
+                                        client_thread,
+                                        thread_data);
+
+        if (pthread_result != 0)
         {
-            syslog(LOG_ERR, "Unable to close client socket: %s",
-                   strerror(errno));
+            syslog(LOG_ERR,
+                   "pthread_create failed: %s",
+                   strerror(pthread_result));
+
+            (void)close(client_fd);
+            free(thread_data);
+            exit_status = -1;
+            break;
         }
 
-        syslog(LOG_INFO, "Closed connection from %s", client_ip);
+        SLIST_INSERT_HEAD(&threads,
+                        thread_data,
+                        entries);
     }
 
     if (g_termination_requested != 0)
@@ -680,6 +927,17 @@ int main(int argc, char *argv[])
                strerror(errno));
         exit_status = -1;
     }
+
+    if (timer_delete(g_timestamp_timer) != 0)
+    {
+        syslog(LOG_ERR,
+            "timer_delete failed: %s",
+            strerror(errno));
+        exit_status = -1;
+    }
+
+    shutdown_all_client_sockets(&threads);
+    join_all_client_threads(&threads);
 
     if ((unlink(AESD_DATA_FILE) != 0) && (errno != ENOENT))
     {
