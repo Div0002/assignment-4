@@ -26,12 +26,35 @@
  * @return the struct aesd_buffer_entry structure representing the position described by char_offset, or
  * NULL if this position is not available in the buffer (not enough data is written).
  */
-struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct aesd_circular_buffer *buffer,
-            size_t char_offset, size_t *entry_offset_byte_rtn )
+struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(
+    struct aesd_circular_buffer *buffer,
+    size_t char_offset,
+    size_t *entry_offset_byte_rtn )
 {
-    /**
-    * TODO: implement per description
-    */
+    uint8_t index = buffer->out_offs;
+    struct aesd_buffer_entry *entry;
+
+    /* Check whether the buffer is empty. */
+    if (!buffer->full && buffer->in_offs == buffer->out_offs)
+        return NULL;
+
+    do {
+        entry = &buffer->entry[index];
+
+        /* Check whether the offset belongs to this entry. */
+        if (char_offset < entry->size) {
+            *entry_offset_byte_rtn = char_offset;
+            return entry;
+        }
+
+        /* Continue searching in the next entry. */
+        char_offset -= entry->size;
+
+        index = (index + 1) %
+            AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+
+    } while (index != buffer->in_offs);
+
     return NULL;
 }
 
@@ -44,9 +67,19 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
 */
 void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
 {
-    /**
-    * TODO: implement per description
-    */
+    /* Store the new entry. */
+    buffer->entry[buffer->in_offs] = *add_entry;
+
+    /* Advance the write index. */
+    buffer->in_offs = (buffer->in_offs + 1) %
+        AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+
+    /* If already full, advance the oldest entry index. */
+    if (buffer->full)
+        buffer->out_offs = buffer->in_offs;
+
+    /* Update the full indicator. */
+    buffer->full = (buffer->in_offs == buffer->out_offs);
 }
 
 /**
