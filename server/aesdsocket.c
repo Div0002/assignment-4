@@ -25,7 +25,15 @@
 #define FILE_TRANSFER_SIZE      (4096U)
 #define INITIAL_PACKET_CAPACITY (1024U)
 
+#ifndef USE_AESD_CHAR_DEVICE
+#define USE_AESD_CHAR_DEVICE 1
+#endif
+
+#if USE_AESD_CHAR_DEVICE
+#define AESD_DATA_FILE "/dev/aesdchar"
+#else
 #define AESD_DATA_FILE "/var/tmp/aesdsocketdata"
+#endif
 
 struct thread_data
 {
@@ -42,7 +50,9 @@ SLIST_HEAD(thread_list, thread_data);
 static volatile sig_atomic_t g_termination_requested = 0;
 //static pthread_mutex_t g_thread_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_file_mutex = PTHREAD_MUTEX_INITIALIZER;
+#if !USE_AESD_CHAR_DEVICE
 static timer_t g_timestamp_timer;
+#endif
 
 /**
  * Records a termination request.
@@ -258,9 +268,13 @@ static int append_packet_to_file(const uint8_t *packet,
     int file_fd;
     int result;
 
+#if USE_AESD_CHAR_DEVICE
+    file_fd = open(AESD_DATA_FILE, O_WRONLY);
+#else
     file_fd = open(AESD_DATA_FILE,
                    O_WRONLY | O_CREAT | O_APPEND,
                    S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+#endif
     if (file_fd < 0)
     {
         syslog(LOG_ERR, "Unable to open %s: %s",
@@ -644,6 +658,7 @@ static void join_all_client_threads(struct thread_list *threads)
     }
 }
 
+#if !USE_AESD_CHAR_DEVICE
 static void add_timestamp(void)
 {
     time_t current_time;
@@ -750,6 +765,8 @@ static int initialize_timestamp_timer(void)
     return 0;
 }
 
+#endif
+
 int main(int argc, char *argv[])
 {
     bool daemon_mode = false;
@@ -807,6 +824,7 @@ int main(int argc, char *argv[])
         }
     }
 
+#if !USE_AESD_CHAR_DEVICE
     /*
      * Remove stale data left by an earlier abnormal termination. During a
      * normal shutdown this file is also removed below.
@@ -821,6 +839,8 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+#endif
+
     if (listen(server_fd, AESD_LISTEN_BACKLOG) != 0)
     {
         syslog(LOG_ERR, "listen failed: %s", strerror(errno));
@@ -829,12 +849,15 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+#if !USE_AESD_CHAR_DEVICE
     if (initialize_timestamp_timer() != 0)
     {
         (void)close(server_fd);
         closelog();
         return -1;
     }
+
+#endif
 
     while (g_termination_requested == 0)
     {
@@ -928,6 +951,7 @@ int main(int argc, char *argv[])
         exit_status = -1;
     }
 
+#if !USE_AESD_CHAR_DEVICE
     if (timer_delete(g_timestamp_timer) != 0)
     {
         syslog(LOG_ERR,
@@ -936,9 +960,12 @@ int main(int argc, char *argv[])
         exit_status = -1;
     }
 
+#endif
+
     shutdown_all_client_sockets(&threads);
     join_all_client_threads(&threads);
 
+#if !USE_AESD_CHAR_DEVICE
     if ((unlink(AESD_DATA_FILE) != 0) && (errno != ENOENT))
     {
         syslog(LOG_ERR, "Unable to delete %s: %s",
@@ -946,6 +973,8 @@ int main(int argc, char *argv[])
                strerror(errno));
         exit_status = -1;
     }
+
+#endif
 
     closelog();
 
